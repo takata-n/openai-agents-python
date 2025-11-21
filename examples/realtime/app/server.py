@@ -6,6 +6,7 @@ import struct
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -20,19 +21,22 @@ from agents.realtime.model_inputs import RealtimeModelSendRawMessage
 # Import TwilioHandler class - handle both module and package use cases
 if TYPE_CHECKING:
     # For type checking, use the relative import
-    from .agent import get_starting_agent
+    from .agent import create_mcp_server, get_starting_agent
 else:
     # At runtime, try both import styles
     try:
         # Try relative import first (when used as a package)
-        from .agent import get_starting_agent
+        from .agent import create_mcp_server, get_starting_agent
     except ImportError:
         # Fall back to direct import (when run as a script)
-        from agent import get_starting_agent
+        from agent import create_mcp_server, get_starting_agent
 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+load_dotenv()
 
 
 class RealtimeWebSocketManager:
@@ -40,12 +44,32 @@ class RealtimeWebSocketManager:
         self.active_sessions: dict[str, RealtimeSession] = {}
         self.session_contexts: dict[str, Any] = {}
         self.websockets: dict[str, WebSocket] = {}
+        self.mcp_servers: list[Any] = []
+
+    async def initialize_mcp_servers(self):
+        """Initialize MCP servers. Should be called once during application startup."""
+        try:
+            mcp_server = await create_mcp_server()
+            self.mcp_servers.append(mcp_server)
+            logger.info("Successfully connected to MCP server at localhost:7777/mcp")
+        except Exception as e:
+            logger.warning(f"Failed to connect to MCP server: {e}. Continuing without MCP tools.")
+
+    async def cleanup_mcp_servers(self):
+        """Cleanup MCP servers. Should be called during application shutdown."""
+        for server in self.mcp_servers:
+            try:
+                await server.cleanup()
+                logger.info(f"Cleaned up MCP server: {server.name}")
+            except Exception as e:
+                logger.error(f"Error cleaning up MCP server: {e}")
 
     async def connect(self, websocket: WebSocket, session_id: str):
         await websocket.accept()
         self.websockets[session_id] = websocket
 
-        agent = get_starting_agent()
+        agent = await get_starting_agent(mcp_servers=self.mcp_servers)
+
         runner = RealtimeRunner(agent)
         # If you want to customize the runner behavior, you can pass options:
         # runner_config = RealtimeRunConfig(async_tool_calls=False)
@@ -193,7 +217,11 @@ manager = RealtimeWebSocketManager()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Startup: Initialize MCP servers
+    await manager.initialize_mcp_servers()
     yield
+    # Shutdown: Cleanup MCP servers
+    await manager.cleanup_mcp_servers()
 
 
 app = FastAPI(lifespan=lifespan)
